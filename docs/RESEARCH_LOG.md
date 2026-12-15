@@ -289,3 +289,26 @@ when thresholds are not tuned on the test set.
 deployment). Model B stacking on Model A's score is deferred: it needs
 out-of-fold Model A scores for every Model B row, otherwise A's
 in-sample scores would leak labels into B.
+
+---
+
+## 2026-12-15 — Deployment preparation for Phase 1
+
+- *Import integrity check.* All file contents of our import (`cead718`)
+  match upstream `990700a` blob for blob. The one difference was a file mode:
+  `scripts/prune_data.py` lost its executable bit when imported on Windows.
+  If the server's cron invokes it directly, deploying would have silently
+  stopped the 6-hourly cleanup (~14 GB/day). Restored; with it, the tree is
+  identical to upstream apart from our changes, so the server can verify its
+  starting point by tree hash.
+- *Pool retention.* `prune_data.py` never touches the pool (training data),
+  reports its size, and deletes pool date folders only when
+  `PRUNE_POOL_DAYS` is set. Tested on a synthetic layout (dry run, then
+  apply).
+- *Runbook.* `docs/DEPLOY_PHASE1.md`: pre-checks, review, restart of only the
+  senders and recv workers, verification with the read-only
+  `scripts/check_data_collection.sh`, storage decision after 24 h, capture
+  job, rollback. The repo is public, so the server fetches it without
+  credentials.
+- Deployment itself is pending (no server access from the development
+  machine).

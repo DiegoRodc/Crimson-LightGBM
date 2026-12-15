@@ -12,7 +12,14 @@ isn't deleted out from under the pipeline.
 
   python3 -I prune_data.py           # dry run (default)
   python3 -I prune_data.py --apply   # actually delete
-Env: PRUNE_GRACE_HOURS (default 24), PRUNE_ROOT (default ~/crimson-agentic-browsing)
+Env: PRUNE_GRACE_HOURS (default 24), PRUNE_ROOT (default ~/crimson-agentic-browsing),
+     PRUNE_POOL_DAYS (default 0 = keep forever)
+
+The LightGBM pool (recv.py: data/recvN/N/pool/{YYMMDD}/, gzipped HTML of
+every fetched page) is training data, so it is never touched by the rule
+above. It is always measured and reported; with PRUNE_POOL_DAYS=N, date
+folders older than N days are deleted too. Copy them elsewhere first if
+they should be kept.
 """
 import glob, json, os, shutil, sys, time
 
@@ -74,6 +81,25 @@ if APPLY:  # drop now-empty date dirs
         except OSError:
             pass
 
+# LightGBM pool: report size, delete date folders past PRUNE_POOL_DAYS
+POOL_DAYS = float(os.environ.get("PRUNE_POOL_DAYS", "0"))
+pool_cutoff = time.strftime("%y%m%d", time.localtime(time.time() - POOL_DAYS * 86400))
+pool_size = pool_freed = pool_deleted = 0
+for dd in glob.glob(f"{ROOT}/data/recv*/*/pool/*"):
+    if not os.path.isdir(dd):
+        continue
+    size = dirsize(dd)
+    name = os.path.basename(dd)
+    if POOL_DAYS > 0 and name.isdigit() and len(name) == 6 and name < pool_cutoff:
+        pool_freed += size
+        pool_deleted += 1
+        if APPLY:
+            shutil.rmtree(dd, ignore_errors=True)
+    else:
+        pool_size += size
+
 print(f"{time.strftime('%Y-%m-%d %H:%M')} {'APPLY' if APPLY else 'DRY RUN'} | "
       f"confirmed domains: {len(confirmed)} | kept folders: {kept} | "
-      f"deleted: {deleted} ({freed/1e9:.1f} GB) | within {GRACE_H:g}h grace: {grace}")
+      f"deleted: {deleted} ({freed/1e9:.1f} GB) | within {GRACE_H:g}h grace: {grace} | "
+      f"pool kept: {pool_size/1e9:.1f} GB"
+      + (f" | pool days deleted: {pool_deleted} ({pool_freed/1e9:.1f} GB, older than {POOL_DAYS:g}d)" if POOL_DAYS > 0 else ""))
