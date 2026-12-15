@@ -224,3 +224,68 @@ the confounding report is empty and Model B has no rows. Certificate
 features are entirely missing for team positives; Model A training will use
 pipeline-native data (cert records labeled by later confirmation) for
 `c_` features.
+
+---
+
+## 2026-12-15 — Phase 3: training and evaluation code (branch `phase3/training`)
+
+**Code.** `scripts/train.py` trains one LightGBM model (A or B) from a
+`build_dataset.py` table. `Crimson/utils/scoring.py` holds the
+categorical encoding, the PU adjustment and a `Scorer` that the pipeline will
+use in Phase 4; training imports the same encoder, so a feature dict becomes
+model input the same way in both places. Output per model: `model.txt`,
+`artifact.json` (ordered features, category vocabularies, PU constant,
+thresholds, feature version, data hash), `metrics.json`, `importance.csv`
+(gain and mean |SHAP|), out-of-fold and test scores.
+
+**Evaluation protocol (decided before any real training run).**
+1. *Held-out test set first.* Default: one fold of StratifiedGroupKFold over
+   `group_id`, so a scam family is never on both sides. Alternative
+   `--test-mode time`: the last 20% by observation time, with groups that
+   also appear earlier purged from training (requires pipeline-native data;
+   team-CSV positives have no detection time).
+2. *Cross-validation on the rest* (StratifiedGroupKFold, 5 folds). Each fold
+   early-stops on a grouped inner split of its own training part, so
+   out-of-fold scores never saw their labels. The final model is trained on
+   all training rows for the median best iteration count.
+3. *Thresholds are chosen on out-of-fold scores, never on the test set*, and
+   then applied unchanged to the test set.
+4. *Positive-Unlabeled learning* (Elkan & Noto 2008, default). Certstream rows
+   are unlabeled, not negative. The classifier estimates P(labeled | x);
+   dividing by c = mean out-of-fold score of labeled positives estimates
+   P(scam | x). Class re-weighting (`scale_pos_weight`) is off by default
+   because it distorts the probabilities this correction relies on.
+5. *Precision at real-world prevalence.* The dataset's positive share is not
+   realistic: team positives span months, the pool spans days. Precision is
+   computed from the ROC at stated prevalences (`--priors`) as
+   precision = pi*TPR / (pi*TPR + (1-pi)*FPR). Rejected domains sampled by
+   send.py at rate r get weight 1/r in evaluation. Because unlabeled rows
+   include undetected scams, FPR is over-estimated and the reported
+   precision is a lower bound.
+6. *Decision band.* t_high = lowest threshold reaching the target precision
+   (default 0.95) at the first prior -> "scam"; t_low = threshold keeping 99%
+   of positives -> below is "benign"; between -> LLM. The share of test rows
+   in the band is reported, since it sets the LLM's load.
+7. *Explanations.* Per-decision SHAP contributions come from LightGBM's
+   `pred_contrib`; no extra dependency.
+
+**Open parameter: the prevalence prior.** It must be estimated from the
+deployed pipeline (confirmed scams per day / domains scored per day at the
+stage where the model runs). Until then results are reported for 0.1%,
+0.5% and 2%.
+
+**Verification.** 14 tests pass (11 feature tests, 3 training tests). The
+end-to-end test generates synthetic scam-like and ordinary domains with
+families of 5 and ~3% hidden scams among the unlabeled rows, runs them
+through `features.py` and `train.py`, and checks: no group on both sides of
+the split; t_low <= t_high; the pipeline `Scorer` reproduces the training
+script's test scores to 1e-6. Synthetic metrics only show the mechanics
+work and are not results. With target precision 0.90 at 5% prevalence, the
+out-of-fold threshold gave 0.90 precision / 0.96 recall in CV and 0.87 / 0.99
+on the test set, i.e. slightly under target on unseen groups, as expected
+when thresholds are not tuned on the test set.
+
+**Not yet run on real data.** Needs certstream unlabeled rows (Phase 1
+deployment). Model B stacking on Model A's score is deferred: it needs
+out-of-fold Model A scores for every Model B row, otherwise A's
+in-sample scores would leak labels into B.
