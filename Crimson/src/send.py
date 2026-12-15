@@ -7,6 +7,7 @@ from datetime import datetime
 from collections import OrderedDict
 from logging.handlers import TimedRotatingFileHandler
 import time
+import random
 import utils.keyword_utils as kw_utils
 from cachetools import LRUCache
 
@@ -54,6 +55,49 @@ def log_domains(url_name, curr_date, filename, mode='a'):
     with open(os.path.join(log_path, filename), mode) as f:
         f.write(f'{url_name}\n')
 
+# --- Certificate records (LightGBM Model A training data) ---
+# The certificate fields (issuer, validity, SAN count, CT log) were dropped
+# right here, and they're only available at this point. One JSON line per
+# new domain goes to logs/{date}/certs.jsonl: every domain that passes the
+# URL filter, plus a random CRIMSON_CERT_SAMPLE_RATE share of the ones that
+# fail. That sample is the realistic certstream background the pre-visit
+# model needs as negatives/unlabeled data (certstream is ~1300 domains/s,
+# far too many to keep in full).
+CERT_SAMPLE_RATE = float(os.environ.get('CRIMSON_CERT_SAMPLE_RATE', '0.01'))
+
+def cert_record(message, url_name, passed):
+    data = message.get('data') or {}
+    leaf = data.get('leaf_cert') or {}
+    issuer = leaf.get('issuer') or {}
+    return {
+        "domain": url_name,
+        "passed_url_filter": passed,
+        "sample_rate": 1.0 if passed else CERT_SAMPLE_RATE,
+        "seen": data.get('seen'),
+        "ct_log": (data.get('source') or {}).get('name'),
+        "cert_index": data.get('cert_index'),
+        "issuer_o": issuer.get('O'),
+        "issuer_cn": issuer.get('CN'),
+        "not_before": leaf.get('not_before'),
+        "not_after": leaf.get('not_after'),
+        "san_count": len(leaf.get('all_domains') or []),
+        "wildcard": any(d.startswith('*') for d in (leaf.get('all_domains') or [])),
+        "fingerprint": leaf.get('fingerprint'),
+    }
+
+# Its own directory so compose can bind-mount just this to the host: the
+# rest of logs/ (all_domains_seen.txt is every certstream sighting, GBs a
+# day) stays in the container as before.
+CERT_LOG_DIR = os.environ.get('CRIMSON_CERT_LOG_DIR', 'cert-logs')
+
+def log_cert(record, curr_date):
+    try:
+        os.makedirs(CERT_LOG_DIR, exist_ok=True)
+        with open(os.path.join(CERT_LOG_DIR, f'certs.jsonl.{curr_date}'), 'a') as f:
+            f.write(json.dumps(record) + '\n')
+    except Exception as e:
+        logger.error(f"Error writing cert record for {record.get('domain')}: {e}")
+
 def enqueue_domains(message, context, channel):
     if message['message_type'] != "certificate_update":
         return
@@ -67,8 +111,11 @@ def enqueue_domains(message, context, channel):
         seen_domains[url_name] = True
         if not kw_utils.match_domain_name_with_keywords(url_name):
             log_domains(url_name, curr_date, 'failed_url_filter.txt', 'a')
+            if random.random() < CERT_SAMPLE_RATE:
+                log_cert(cert_record(message, url_name, False), curr_date)
             continue
         log_domains(url_name, curr_date, 'passed_url_filter.txt', 'a')
+        log_cert(cert_record(message, url_name, True), curr_date)
         
         channel.basic_publish(
             exchange='',

@@ -367,6 +367,43 @@ directly, so screenshot failures show up in those containers' own logs.
 
 ## 6. Change log
 
+### December 2026: keep training data for a LightGBM classifier
+
+Everything the pipeline rejected was deleted, so it kept positives only, and
+a classifier can't be trained or evaluated without negatives from the same
+certstream stream. Nothing below changes what reaches `ocr_results` or
+`confirmed_scams`.
+
+- **`recv.py` unlabeled pool.** `check()` writes one JSON line per domain to
+  `results/{SYSNO}/pool.jsonl.{date}` however it ends (`outcome`:
+  `unreachable`, `http_error`, `too_few_words`, `parse_error`,
+  `screenshot_failure`, `ocr_failure`, `no_keyword_match`,
+  `keyword_positive`, `timeout`, `exception`). Fields: resolved IPs (with an
+  OpenDNS block-page flag), HTTP status, final URL, redirect hosts, headers,
+  title, word count, JS libraries, IOCs, OCR text and which keyword buckets
+  matched; positives add `creation_date` and `ip_info`. Raw HTML of every
+  fetched page is kept gzipped in `data/{SYSNO}/pool/{date}/`
+  (`CRIMSON_POOL_HTML=0` turns that off). `results/` already rsyncs to
+  central; `pool/` does not, and `prune_data.py` doesn't touch it, so give
+  it its own retention once we know the daily volume. The fetch error is now
+  recorded instead of swallowed (§4).
+- **`send.py` certificate records.** Issuer, validity, SAN count, wildcard,
+  CT log and fingerprint go to `cert-logs/certs.jsonl.{date}` for every
+  URL-filter pass and a `CRIMSON_CERT_SAMPLE_RATE` (default 1%) sample of
+  rejects, bind-mounted to `results/sender{1,2}/`. The sampled rejects are
+  the realistic background for the pre-visit model.
+- **`Crimson/tools/capture_sites.py`** snapshots the team's known scam sites
+  (HTML, screenshot, OCR) fetched exactly as recv.py does, in the same record
+  format; resumable.
+- **`scripts/resolve_dns.py`** re-resolves the team site lists through
+  non-filtering resolvers (1.1.1.1, 8.8.8.8) and maps IPs to ASNs via Team
+  Cymru. 1,096 of the 11,701 Aug-11 sites carried Cisco OpenDNS block-page
+  IPs (653 as `last_seen_ip`, all with ASN AS36692), which leaks the label.
+- **`scripts/fix_wallet_csv.py`** repairs the 372 wallet rows whose chain and
+  address (and so `wallet_key`) were swapped before validation, which is why
+  the API answered "Invalid network". They need revalidating; the writer is
+  outside this repo.
+
 ### November 2026: recv zombie-reaping (`init: true`)
 
 After a host reboot, the recv containers silently stopped producing any

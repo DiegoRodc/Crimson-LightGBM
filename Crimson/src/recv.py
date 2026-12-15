@@ -14,6 +14,10 @@ import signal
 import json
 import subprocess
 import socket
+import gzip
+import hashlib
+import ipaddress
+from urllib.parse import urlparse
 import logging
 from logging.handlers import TimedRotatingFileHandler
 from cachetools import LRUCache
@@ -82,6 +86,25 @@ REMOTE_CHECK_PATH = os.environ.get('CRIMSON_REMOTE_CHECK_PATH', 'crimson-central
 OCR_RESULTS_QUEUE = 'ocr_results'  # published to on a positive match; consumed by validate.py
 visited_cache = LRUCache(maxsize=1000)
 
+# --- Unlabeled pool (LightGBM training data) ---
+# Every domain check() sees gets one JSON line in
+# results/{SYSNO}/pool.jsonl.{date}, whatever the outcome, and every page
+# fetched gets its raw HTML kept gzipped under data/{SYSNO}/pool/{date}/.
+# Before this, everything that wasn't a keyword match was rm -rf'd, so the
+# pipeline kept no negatives at all. Only raw material is stored here
+# (fetch metadata, HTML, OCR text, IOCs, what the keyword filter matched);
+# model features are derived later by one shared features module so
+# training and live inference compute them the same way.
+POOL_SCHEMA = 1
+POOL_KEEP_HTML = os.environ.get('CRIMSON_POOL_HTML', '1') != '0'
+POOL_HTML_MAX_BYTES = int(os.environ.get('CRIMSON_POOL_HTML_MAX_BYTES', str(2_000_000)))
+POOL_TEXT_MAX_CHARS = int(os.environ.get('CRIMSON_POOL_TEXT_MAX_CHARS', '10000'))
+# Cisco OpenDNS/Umbrella block-page addresses (146.112.61.104-.111). A
+# filtering resolver answers with these for domains it already flags, so an
+# IP or ASN taken from them describes the block page, not the site -- and
+# correlates with the label. Recorded so these rows can be excluded.
+OPENDNS_BLOCK_NET = ipaddress.ip_network('146.112.61.104/29')
+
 def ensure_directory_exists(directory_path):
     if not os.path.exists(directory_path):
         try:
@@ -95,7 +118,8 @@ def sync ( url_name, curr_date, local_file_path, remote_file_path ):
     except Exception as e:
         log(f"{url_name},{e}", curr_date, 'rsync-failure.txt', 'a')
 
-def OCR(url_name, curr_date, html_content):
+def OCR(url_name, curr_date, html_content, rec=None):
+    if rec is None: rec = {}
     global ocr_domains
     ocr_domains += 1
     log(ocr_domains, curr_date, 'ocr_domains.txt', 'w')
@@ -114,6 +138,8 @@ def OCR(url_name, curr_date, html_content):
         log(f"{url_name},OCR (),{e}", curr_date, 'errors.txt', 'a')
         return False
     matches = [find_intersection(text_splits, STEMMED_INVEST_WORDS), find_intersection(text_splits, STEMMED_COIN_WORDS), find_intersection(text_splits, STEMMED_CONTEXT_WORDS)]
+    rec['ocr_text'] = text[:POOL_TEXT_MAX_CHARS]
+    rec['keyword_matches'] = {'invest': sorted(matches[0]), 'coin': sorted(matches[1]), 'context': sorted(matches[2])}
     if len(matches[0]) and len(matches[2]) and len(matches[1]):
         return text
     return False
@@ -156,7 +182,42 @@ def get_website_title(html_content):
         else: return "No Title."
     except requests.exceptions.RequestException as e:
         return "No Title."
-def is_domain_available (url_name, curr_date):
+def resolve_ips(url_name, rec):
+    # System resolver, the same answer requests.get() is about to connect to.
+    try:
+        ips = sorted(set(socket.gethostbyname_ex(url_name)[2]))
+    except Exception as e:
+        rec['dns_error'] = type(e).__name__
+        return
+    rec['ips'] = ips
+    rec['ips_opendns_block'] = any(ipaddress.ip_address(ip) in OPENDNS_BLOCK_NET for ip in ips)
+
+def save_pool_html(url_name, curr_date, response, rec):
+    raw = response.content or b''
+    rec['html_sha256'] = hashlib.sha256(raw).hexdigest()
+    if not POOL_KEEP_HTML or not raw:
+        return
+    try:
+        pool_dir = f"data/{SYSNO}/pool/{curr_date}"
+        ensure_directory_exists(pool_dir)
+        path = os.path.join(pool_dir, f"{url_name}.html.gz")
+        with gzip.open(path, 'wb') as f:
+            f.write(raw[:POOL_HTML_MAX_BYTES])
+        rec['html_path'] = path
+        rec['html_truncated'] = len(raw) > POOL_HTML_MAX_BYTES
+    except Exception as e:
+        log(f"{url_name},save_pool_html (),{e}", curr_date, 'errors.txt', 'a')
+
+def write_pool_record(rec, curr_date):
+    try:
+        ensure_directory_exists(f"results/{SYSNO}/")
+        with open(os.path.join('results', SYSNO, f"pool.jsonl.{curr_date}"), 'a', encoding='utf-8') as f:
+            f.write(json.dumps(rec, default=str, ensure_ascii=False) + '\n')
+    except Exception as e:
+        log(f"{rec.get('domain')},write_pool_record (),{e}", curr_date, 'errors.txt', 'a')
+
+def is_domain_available (url_name, curr_date, rec=None):
+    if rec is None: rec = {}
     global less_words_domains
     def extract_js_libraries(html_content):
         soup = BeautifulSoup(html_content, 'html.parser')
@@ -165,19 +226,37 @@ def is_domain_available (url_name, curr_date):
         return js_libraries
     try:
         response = requests.get('http://' + url_name, timeout=10)
+    except Exception as e:
+        # Used to be swallowed with no trace at all (PIPELINE.md §4).
+        rec['fetch_error'] = type(e).__name__
+        return False
+    try:
+        rec['http_status'] = response.status_code
+        rec['final_url'] = response.url
+        rec['redirect_hosts'] = [urlparse(r.url).hostname for r in response.history]
+        rec['content_type'] = response.headers.get('Content-Type')
+        rec['server'] = response.headers.get('Server')
+        rec['html_bytes'] = len(response.content or b'')
+        rec['fetch_seconds'] = round(response.elapsed.total_seconds(), 3)
         if str(response.status_code)[0] not in ['4', '5']: #200s,300s
             html_content = response.text
+            save_pool_html(url_name, curr_date, response, rec)
+            try: rec['title'] = get_website_title(html_content)
+            except Exception: pass
             plain_text = str(text_converter.handle(response.text)).split()
+            rec['word_count'] = len(plain_text)
             if len(plain_text) < 20:
                 less_words_domains += 1
                 log(less_words_domains, curr_date, 'less_words_domains.txt', 'w')
                 return False
             js_libraries = extract_js_libraries(html_content)
+            rec['js_libraries'] = js_libraries
             return (js_libraries, html_content)
         else:
             log(f"{url_name}", curr_date, 'unavailable.txt', 'a')
             return False
     except Exception as e:
+        rec['parse_error'] = type(e).__name__
         return False
 
 def get_domain_creation_date(url_name, curr_date):
@@ -195,9 +274,10 @@ def get_domain_creation_date(url_name, curr_date):
         log(f"{url_name},get_domain_creation_date (),{e}", curr_date, 'errors.txt', 'a')
         return "Creation date information not found."
 
-def handlePositives (url_name, text, js_libraries, html_content, path, curr_date, channel):
+def handlePositives (url_name, text, js_libraries, html_content, path, curr_date, channel, ioc=None):
     check_path = f"data/{SYSNO}/check/{curr_date}/"
-    ioc = getioc(url_name, curr_date, html_content)
+    if ioc is None:
+        ioc = getioc(url_name, curr_date, html_content)
     ensure_directory_exists (check_path)
     os.system(f"cp {path} {check_path} -r")
     ip_info = getIPInfo (url_name)
@@ -228,6 +308,7 @@ def handlePositives (url_name, text, js_libraries, html_content, path, curr_date
         )
     except Exception as e:
         log(f"{url_name},handlePositives publish (),{e}", curr_date, 'errors.txt', 'a')
+    return log_data
 
 def log_result (url_name, curr_date, filename, mode='a'):
     filename = f"{filename}.{curr_date}"
@@ -236,6 +317,29 @@ def log_result (url_name, curr_date, filename, mode='a'):
         f.write(f'{datetime.now(timezone(timedelta(hours=-5))).strftime("%H:%M:%S")}:\t{url_name}\n')
 
 def check(url_name, curr_date, channel):
+    # One pool record per domain, written however check ends -- including a
+    # TimeoutError from the 55s alarm, which propagates through here.
+    t0 = time.time()
+    rec = {
+        "schema": POOL_SCHEMA,
+        "domain": url_name,
+        "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "worker": SYSNO,
+        "outcome": "exception",
+    }
+    try:
+        return _check(url_name, curr_date, channel, rec)
+    except TimeoutError:
+        rec['outcome'] = 'timeout'
+        raise
+    except Exception as e:
+        rec['exception'] = f"{type(e).__name__}: {e}"[:300]
+        raise
+    finally:
+        rec['seconds'] = round(time.time() - t0, 2)
+        write_pool_record(rec, curr_date)
+
+def _check(url_name, curr_date, channel, rec):
     global unavailable_domains
     global domains_checked
     domains_checked += 1
@@ -244,16 +348,25 @@ def check(url_name, curr_date, channel):
     Check Availability of domain
     '''
     start = time.time()
-    domain_availability = is_domain_available (url_name, curr_date)
+    resolve_ips(url_name, rec)
+    domain_availability = is_domain_available (url_name, curr_date, rec)
     if not domain_availability:
         unavailable_domains += 1
         log(unavailable_domains, curr_date, 'unavailable_domains.txt', 'w')
         end = time.time()
         log(f"{url_name},{end-start}", curr_date, 'time_availability.txt', 'a')
+        if 'parse_error' in rec: rec['outcome'] = 'parse_error'
+        elif 'word_count' in rec: rec['outcome'] = 'too_few_words'
+        elif 'http_status' in rec: rec['outcome'] = 'http_error'
+        else: rec['outcome'] = 'unreachable'
         return f"unreachable."
     js_libraries, html_content = domain_availability
     end = time.time()
     log(f"{url_name},{end-start}", curr_date, 'time_availability.txt', 'a')
+    # IOCs (wallets, handles, emails) for every reachable page, not just
+    # positives: wallet presence is one of the strongest features we have.
+    ioc = getioc(url_name, curr_date, html_content)
+    rec['ioc'] = ioc
 
     '''
     Full-page Screenshot
@@ -279,6 +392,7 @@ def check(url_name, curr_date, channel):
             if os.path.exists(sspath): os.system(f'rm -rf {sspath}')
             end = time.time()
             log(f"{url_name},{end-start}", curr_date, 'time_screenshot.txt', 'a')
+            rec['outcome'] = 'screenshot_failure'
             return f"screenshot failure."
         end = time.time()
         log(f"{url_name},{end-start}", curr_date, 'time_screenshot.txt', 'a')
@@ -286,20 +400,25 @@ def check(url_name, curr_date, channel):
         log(f"{url_name},selenium_obj.take_screenshot (),{e}", curr_date, 'errors.txt', 'a')
         end = time.time()
         log(f"{url_name},{end-start}", curr_date, 'time_screenshot.txt', 'a')
+        rec['outcome'] = 'screenshot_failure'
         return "screenshot failure"
 
     '''
     Perform OCR
     '''
     start = time.time()
-    text = OCR(url_name, curr_date, html_content)
+    text = OCR(url_name, curr_date, html_content, rec)
     if not text: # OCR Failure, so deleting the files.
         if os.path.exists(sspath): os.system(f'rm -rf {sspath}')
         end = time.time()
         log(f"{url_name},{end-start}", curr_date, 'time_OCR.txt', 'a')
+        rec['outcome'] = 'no_keyword_match' if 'keyword_matches' in rec else 'ocr_failure'
         return f"OCR failure."
     else: # positive! saving in check folder.
-        handlePositives (url_name, text, js_libraries, html_content, sspath, curr_date, channel)
+        positive = handlePositives (url_name, text, js_libraries, html_content, sspath, curr_date, channel, ioc=ioc)
+        rec['outcome'] = 'keyword_positive'
+        rec['creation_date'] = positive.get('creation_date')
+        rec['ip_info'] = positive.get('ip_info')
     end = time.time()
     log(f"{url_name},{end-start}", curr_date, 'time_OCR.txt', 'a')
     return f"Scam Found!"
