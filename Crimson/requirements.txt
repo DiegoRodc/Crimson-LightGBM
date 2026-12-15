@@ -1,0 +1,16 @@
+pika
+pytz
+requests
+html2text
+pytesseract
+python-whois
+pillow
+beautifulsoup4
+lxml
+cachetools
+iocsearcher
+websocket-client
+selenium
+wordninja-enhanced
+tldextract
+nltk
